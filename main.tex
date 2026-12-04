@@ -1,0 +1,933 @@
+\documentclass[sigconf,anonymous,review]{acmart}
+
+
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage[noend]{algorithmic}
+\definecolor{ForestGreen}{RGB}{34,139,34}
+\renewcommand{\algorithmiccomment}[1]{\unskip\ \textcolor{ForestGreen}{%
+    \textit{\(\triangleright\) #1}}}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{adjustbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+
+\usepackage{todonotes}
+
+\setcopyright{none}
+\acmYear{2027}
+\acmDOI{}
+\acmISBN{}
+\acmConference[CODASPY '27]{ACM Conference on Data and Application Security and Privacy}{June 14--17, 2027}{Fort Collins, CO, USA}
+
+\begin{document}
+\title{LZJD Digest Construction and Comparison with Portable SIMD}
+\subtitle{Data/Toolset paper}
+\author{Anonymous Author(s)}
+\begin{abstract}
+The Lemepl-Ziv Jaccard Distance (LZJD) has become a popular method for digital forensics and machine learning applications, as it efficiently converts an arbitrary, potentially corrupted byte sequence ranging from tens to thousands of MBs into a compact representation that supports metric distance comparisons. As dataset sizes grow, however, inefficiencies in existing implementations hinder use and increase costs. We detail how the construction and comparison procedure can use Single Instruction Multiple Data (SIMD) to become up to \todo{times faster here} across Intel and ARM devices. 
+\end{abstract}
+\ccsdesc[500]{Security and privacy~Malware and its mitigation}
+\ccsdesc[300]{Theory of computation~Sorting and searching}
+\keywords{Lempel--Ziv Jaccard Distance, malware analysis, SIMD, set intersection}
+\maketitle
+
+\section{Tool and Reference Behavior}
+
+File similarity helps analysts group related malware samples without executing
+them~\cite{raff2018digest}. Lempel--Ziv Jaccard Distance (LZJD) summarizes files
+as sets of phrase hashes and compares their overlap~\cite{raff2017lzjd}.
+The C tool generates digests from files, compares saved digests, or generates
+and compares them in one invocation. Its CMake build uses SIMDe for portable
+single-instruction, multiple-data (SIMD) operations~\cite{simde}.
+The artifact includes the C source, a benchmark mode for per-file read,
+update, and finalization times, and tests for the signed-order intersection
+kernels and jLZJD reference outputs. In the source tree, \texttt{make check}
+from \texttt{inference/} builds the tool and runs both test suites.
+
+The reference Java tool, jLZJD~\cite{jlzjd}, appends each input byte to the
+current phrase and hashes that prefix with 32-bit MurmurHash3~\cite{murmur3}.
+An insertion-only set accepts a hash once. A successful insertion ends the
+phrase and resets the hash state. A repeated hash, including a collision,
+extends the phrase at the next byte. The digest keeps up to 1,024 accepted
+hashes, sorted in signed 32-bit order. The CLI writes big-endian values in a
+Base64-encoded, 4,096-byte buffer. The C writer zeros the unused suffix.
+The serialized format has no length field, so the C reader interprets
+trailing zero words as padding, including a genuine final hash of zero.
+
+\section{Related work}
+
+\paragraph{Scalar merge.}
+The standard method advances through two sorted arrays and emits or counts an
+element when the current values are equal.  Otherwise it advances the array
+with the smaller value.  It performs linear work and has data-dependent
+branches.  We evaluate both materializing and count-only forms.  The latter
+removes output writes because LZJD requires only the intersection
+cardinality~\cite{inoue2014intersection}.
+
+\paragraph{Inoue blocked intersection.}
+Inoue, Ohara, and Taura compare all pairs in two small blocks, then advance one
+or both blocks from their maximum values.  Their scalar model selects a
+$3\!\times\!3$ block.  Their hierarchical SIMD form uses a $4\!\times\!4$
+partial-value filter and performs full-width scalar comparisons only for
+candidate pairs.  This exchanges more equality tests for fewer unpredictable
+block-advance decisions~\cite{inoue2014intersection}.
+
+\paragraph{Inoue low-16 filter.}
+The x86 control compares the low 16 bits of two eight-value blocks with the
+SSE4.2 string-and-text instruction and verifies candidate blocks with 32-bit
+comparisons~\cite{inoue2014intersection}.  Apple NEON has no corresponding
+string-and-text instruction.  Our Apple control therefore performs the same
+low-16 candidate test with ordinary 16-bit parallel comparisons followed by
+the same exact verification.  The saturating-rebase control is an additional
+modification: it subtracts the smaller block head, saturates differences to 16
+bits, applies the low-16 test, and verifies every candidate at full width.
+Saturated values remain candidates, so the modification does not introduce
+false negatives.
+
+\paragraph{FastPFor V1.}
+The pinned FastPFor implementation selects V1 for the equal-length arrays used
+here.  V1 broadcasts one value from one input and tests it against a short
+block from the other input.  Its scalar, 128-bit, and 256-bit forms materialize
+the intersection.  The evaluated copy includes a bounds-check ordering fix in
+the AVX2 tail; the intersection strategy is otherwise unchanged from the
+pinned implementation associated with Lemire, Boytsov, and
+Kurz~\cite{lemire2016intersection}.
+
+\paragraph{Batcher odd--even merge.}
+Batcher's odd--even network merges two fixed-size sorted blocks through a
+fixed sequence of compare--exchange stages~\cite{batcher1968sorting}.  Our
+set-intersection control counts adjacent equal values after merging.  The Intel
+control uses two native 256-bit vectors.  The M2 control expresses a logical
+512-bit vector that SIMDe decomposes into 128-bit NEON operations.  This is an
+application of the published sorting network, not the proposed comparison
+method.
+
+\paragraph{Implementation controls.}
+The conflict-detection method concatenates two blocks and counts values that
+duplicate an earlier value.  It is an instruction-based control rather than a
+prior set-intersection algorithm.  The exact equality matrices and their
+two-step look-ahead variants are introduced in this work and are described in
+Section~\ref{sec:digest-comparison}.
+
+\section{Method}
+
+\subsection{Digest creation}
+\label{sec:digest-creation}
+
+Digest construction spends a set lookup on each candidate prefix in the
+reference parse. The C implementation produces the same accepted hashes
+while skipping lookups known to reject and batching hashes at eligible phrase
+boundaries. Figure~\ref{fig:pipeline} shows the two paths.
+
+\begin{figure}[!h]
+\centering
+\begin{tikzpicture}[
+    >=Latex,
+    node distance=9mm and 5mm,
+    stage/.style={draw, rounded corners, align=center, minimum height=10mm,
+                  text width=22mm, inner sep=1.5mm, font=\small},
+    minor/.style={draw, align=center, minimum height=10mm, text width=18mm,
+                  inner sep=1.5mm, font=\small},
+    every edge/.style={draw, ->, line width=0.6pt}
+]
+\node[minor] (bytes) {buffered\\bytes};
+\node[stage, right=of bytes, fill=orange!12] (fullk)
+    {completed-$k$\\filter};
+\node[stage, right=of fullk, fill=blue!10] (load)
+    {bulk vector\\load};
+\node[stage, below=of load, fill=green!10] (spec)
+    {speculative\\MurmurHash3};
+\node[stage, left=of spec, fill=purple!10] (quotient)
+    {exact bucketed\\quotient set};
+\node[minor, left=of quotient] (digest) {signed\\min-hash};
+
+\path (bytes) edge (fullk)
+      (fullk) edge (load)
+      (load) edge (spec)
+      (spec) edge (quotient)
+      (quotient) edge (digest);
+\draw[->, line width=1.1pt, dash pattern=on 4pt off 2pt]
+    (fullk) -- (quotient);
+\end{tikzpicture}
+\caption{Digest-construction data path. The dashed path handles an incomplete
+completed-$k$ prefix and the first failed speculation.}
+\Description{Buffered bytes pass through the completed-length filter. The fast
+path loads and hashes a batch. Both paths use the quotient set and update the
+digest with newly accepted hashes.}
+\label{fig:pipeline}
+\end{figure}
+
+Algorithm~\ref{alg:digest} defines a logical vector width $W$.  The implementation
+uses $W=8$ lanes of 32-bit MurmurHash3 arithmetic.  \textsc{InsertIfAbsent}
+returns true exactly when the hash was absent and has been inserted.
+$\operatorname{smallest}_m(S)$ denotes the at most $m$ smallest values of $S$.
+The heap accepts $h$ when it has fewer than $m$ values; otherwise, $h$ replaces
+the heap maximum exactly when $h$ is smaller.
+
+\begin{algorithm}[!h]
+\caption{LZJD digest construction with completed-prefix skipping and
+speculative batch hashing}
+\label{alg:digest}
+\begin{algorithmic}[1]
+\REQUIRE byte sequence $X[0\ldots n-1]$
+\REQUIRE capacity $m=1024$, vector width $W$ in lanes
+\STATE $Q \gets$ empty exact hash set sized from $n$
+\STATE $H \gets$ signed maximum heap of capacity $m$
+\STATE $a_1\gets0$; $a_2\gets0$
+    \COMMENT{successful insertions by phrase length}
+\STATE $r \gets 0$ \COMMENT{largest completed short length}
+\STATE $s \gets$ empty MurmurHash3 phrase state
+\STATE $i \gets 0$
+\WHILE{$i<n$}
+    \STATE $bulkReady\gets (r=2)$ \textbf{and} ($s$ is empty)
+    \IF{$bulkReady$ \AND at least $4W$ buffered bytes remain}
+        \STATE $B \gets \textsc{LoadVector}(X,i,W)$
+        \STATE $T \gets \textsc{ExtractThreeByteWords}(B,W)$
+        \STATE $hashes \gets \textsc{HashTriplesInParallel}(T)$
+        \FOR[commit in byte order]{$j\gets0$ \textbf{to} $W-1$}
+            \STATE $h\gets hashes[j]$
+            \STATE $isNew \gets \textsc{InsertIfAbsent}(Q,h)$
+            \IF{$isNew$}
+                \STATE $H\gets\operatorname{smallest}_m(H\cup\{h\})$
+                \STATE $i\gets i+3$
+            \ELSE
+                \STATE reset $s$; append $X[i],X[i+1],X[i+2]$
+                    \COMMENT{restore the rejected phrase}
+                \STATE $i\gets i+3$
+                \STATE \textbf{break}
+            \ENDIF
+        \ENDFOR
+        \STATE \textbf{continue}
+    \ENDIF
+    \STATE $b\gets X[i]$ \COMMENT{extend the current phrase}
+    \STATE $i\gets i+1$
+    \STATE $(s,h)\gets\textsc{AppendByteAndHash}(s,b)$
+    \IF{$|s|\le r$}
+        \STATE \textbf{continue} \COMMENT{this length is exhausted}
+    \ENDIF
+    \STATE $isNew\gets\textsc{InsertIfAbsent}(Q,h)$
+    \IF[a new phrase ends here]{$isNew$}
+        \IF{$|s|\in\{1,2\}$}
+            \STATE $a_{|s|}\gets a_{|s|}+1$
+            \WHILE{$r<2$ \textbf{and} $a_{r+1}=256^{r+1}$}
+                \STATE $r\gets r+1$
+                    \COMMENT{every string of this length has inserted}
+            \ENDWHILE
+        \ENDIF
+        \STATE $H\gets\operatorname{smallest}_m(H\cup\{h\})$
+        \STATE $s\gets$ empty phrase state
+    \ENDIF
+\ENDWHILE
+\STATE $D\gets$ values of $H$ sorted in signed 32-bit order
+\STATE \textbf{return} $D$ as $m$ big-endian words, zero padded
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Bulk loading}
+\label{sec:bulk-loading}
+
+Eight adjacent three-byte candidates occupy 24 bytes, but SIMD hashing
+requires eight 32-bit lanes. Bulk loading packs the candidates into eight
+zero-extended words with two byte shuffles. The code loads 32 buffered bytes
+and aligns the upper half to start at byte 12. AVX2 uses one 256-bit load
+and \texttt{vpalignr}/\texttt{vpshufb}. On Apple Arm64, the same SIMDe source
+uses two 128-bit NEON loads and \texttt{ext}/\texttt{tbl}.
+
+\subsubsection{Completed-$k$ filter}
+\label{sec:completed-k}
+
+Once all hashes for length $k$ are present, every lookup at that length
+rejects. The completed-$k$ filter skips those lookups for a contiguous
+prefix of lengths starting at one. It still updates the running hash state.
+For $k=1$ and $k=2$, the implementation counts successful insertions in
+8- and 16-bit unsigned counters. A given byte string can insert at most once,
+so wraparound at $256^k$ proves that every length-$k$ string has inserted.
+A collision can keep a counter below its threshold, in which case the code
+continues to check the set. In the 1,200-file workload, 1,014 files completed
+length one and 180 completed both lengths. The filter skipped 43.5\% of
+candidate lookups across the workload.
+
+\subsubsection{Speculative hash construction}
+\label{sec:speculative-hash}
+
+Phrase boundaries depend on earlier set insertions, which limits parallel
+hashing. After lengths one and two are complete, the first possible new
+phrase has length three. The tool hashes eight three-byte candidates in
+parallel, then commits candidates in input order. AVX2 computes eight lanes
+at once and NEON computes two groups of four. At the first rejected hash, the
+tool restores that candidate's three-byte hash state, discards the remaining
+lanes, and extends the rejected candidate byte by byte. In the 1,200-file
+measurement, 61.62\% of length-three candidates after completion inserted.
+
+\subsubsection{Exact bucketed quotient set}
+\label{sec:quotient-set}
+
+Storing each accepted hash as a full 32-bit key increases the working set.
+The tool stores the low bits of each key in a fixed bucket and uses an
+exact overflow set for full keys. To size the buckets before parsing, the
+tool bounds the number of accepted phrases from the file length $n$. Define
+\[
+ B_k=\sum_{i=1}^{k} i256^i,\qquad D_k=\sum_{i=1}^{k}256^i,
+\]
+and choose $k$ such that $B_k\le n<B_{k+1}$. The phrase bound is
+\[
+ P(n)=\min\!\left(2^{32},D_k+\left\lfloor
+       \frac{n-B_k}{k+1}\right\rfloor\right).
+\]
+The bound follows by consuming all available shorter distinct strings before
+longer strings.  Hash collisions can only reduce the emitted count.
+
+The set borrows the quotient/remainder split from quotient
+filters~\cite{bender2012quotient}. It selects $2^q$ buckets with a target
+occupancy of six and eight slots per bucket. The high $q$ bits select the
+bucket and the remainder identifies the key within it. A combined lookup
+and insertion compares the bucket's occupied slots in parallel. When the
+bucket is full and the key is absent there, the operation probes or inserts
+the full key in the open-addressed overflow set.
+
+For $q\ge16$, eight remainders occupy one 128-bit vector.  For $q<16$, eight
+remainders occupy one logical 256-bit vector.  Intel uses one AVX2 comparison in
+the latter case.  SIMDe maps it to two NEON comparisons on ARM.  Only 1.77\% of
+checked queries in a 100-file EMBER2024 sample~\cite{joyce2025ember2024}
+used $q<16$. A 16-lane table reduced
+overflow insertions from 2,833,307 to 1,331 but increased Intel runtime from
+10.277 to 12.076 seconds.  The selected eight-lane table spilled 1.90\% of
+distinct hashes in the same sample.
+
+\subsection{Digest comparison}
+\label{sec:digest-comparison}
+
+Scalar merge branches on individual values in two sorted digests. Exact
+block equality counts their intersection with parallel equality tests and
+advances one or both blocks per iteration. Given decoded digest lengths
+$n_A$ and $n_B$ and intersection count $c$, Jaccard similarity is
+\[
+  J(A,B)=\frac{c}{n_A+n_B-c}
+\]
+when the union is nonempty. The CLI reports the nearest integer percentage,
+with 100 for an empty union.
+
+For each pair of blocks, the 256-bit kernel broadcasts each value of the
+second block and compares it with all eight values of the first. The kernel
+combines the comparisons into one match flag per lane and counts the set
+flags. The digest values are unique, so each flag contributes at most one
+match.
+
+After a block comparison, the block with the smaller maximum is complete.  If
+$\max(A')\leq\max(B')$, an unmatched value in $A'$ cannot occur in a later
+block of $B$, because every later value of $B$ is greater than $\max(B')$.
+The corresponding argument applies to $B'$.  Both blocks advance when their
+maxima are equal.  At least one block therefore advances at every iteration.
+The remaining suffix is handled by scalar merge.  Algorithm~\ref{alg:digest-intersection}
+gives the complete comparison procedure.
+
+\begin{algorithm}[!h]
+\caption{Exact block equality with safe block retirement}
+\label{alg:digest-intersection}
+\begin{algorithmic}[1]
+\REQUIRE unique arrays $A[0\ldots n_A-1]$ and $B[0\ldots n_B-1]$
+\REQUIRE both arrays sorted in signed 32-bit order
+\REQUIRE block width $W$
+\STATE $i\gets0$
+\STATE $j\gets0$
+\STATE $c\gets0$ \COMMENT{matches counted so far}
+\WHILE{$i+W\leq n_A$ \textbf{and} $j+W\leq n_B$}
+    \STATE $A'\gets A[i\ldots i+W-1]$ \COMMENT{next block of $A$}
+    \STATE $B'\gets B[j\ldots j+W-1]$ \COMMENT{next block of $B$}
+    \FORALL{$x\in\{0,\ldots,W-1\}$ \textbf{in parallel}}
+        \STATE $matched_x\gets\textbf{false}$ \COMMENT{one flag per $A'_x$}
+        \FOR{$y\gets0$ \textbf{to} $W-1$}
+            \IF{$A'_x=B'_y$}
+                \STATE $matched_x\gets\textbf{true}$
+            \ENDIF
+        \ENDFOR
+    \ENDFOR
+    \STATE $blockMatches\gets\displaystyle\sum_{x=0}^{W-1}[matched_x]$
+        \COMMENT{one count per unique value}
+    \STATE $c\gets c+blockMatches$
+    \IF{$A'_{W-1}\leq B'_{W-1}$}
+        \STATE $i\gets i+W$ \COMMENT{$A'$ cannot match a later $B$ block}
+    \ENDIF
+    \IF{$B'_{W-1}\leq A'_{W-1}$}
+        \STATE $j\gets j+W$ \COMMENT{$B'$ cannot match a later $A$ block}
+    \ENDIF
+\ENDWHILE
+\STATE $A_{tail}\gets A[i\ldots n_A-1]$ \COMMENT{unprocessed suffix}
+\STATE $B_{tail}\gets B[j\ldots n_B-1]$ \COMMENT{unprocessed suffix}
+\STATE $t\gets\textsc{ScalarMergeCount}(A_{tail},B_{tail})$
+    \COMMENT{standard two-pointer merge}
+\STATE \textbf{return} $c+t$
+\end{algorithmic}
+\end{algorithm}
+
+The implementation evaluates $W=8$ with a logical 256-bit operation.  AVX2
+holds eight 32-bit values in one vector.  SIMDe maps the same source to two
+four-value NEON operations on Apple.  Equality is a bitwise 32-bit test;
+signedness affects only the maximum comparisons used for block advancement.
+This form avoids the candidate-verification pass of partial-value filters and
+the data rearrangement of a comparator network.  The evaluated 128-bit,
+256-bit, and 512-bit forms vary block size and physical width.  Wider forms
+perform more equality and rearrangement work and are retained as measured
+controls rather than assumed to be faster.
+
+\section{Results}
+
+\subsection{Experimental procedure}
+
+The Intel system uses a Core Ultra 7 265K with 20 cores: eight performance
+cores and 12 efficiency cores.  It provides SSE4.2 and AVX2 and uses GCC 14.2.0
+and OpenJDK 21.0.9.  Single-threaded digest-comparison benchmarks are pinned to
+one performance core; scaling runs bind the process to the selected logical
+CPUs.  The Apple system uses an M2 Max with 12 cores: eight performance cores and
+four efficiency cores.  It provides Arm NEON and uses LLVM Clang 21.0.0 and
+OpenJDK 25.0.1.  Wider logical SIMDe vectors are split or emulated, and macOS
+affinity is not used.  The Xeon VM is a KVM guest with two vCPUs
+representing one two-thread Intel Xeon family 6, model 85 core at 2.00 GHz.  It
+provides AVX2 and AVX-512F/CD/BW/DQ/VL and uses GCC 11.4.0 and OpenJDK 21.0.11.
+Its digest-comparison benchmarks are single-threaded.  Native programs use
+\texttt{-O3}, native CPU code generation, and POSIX threads.  Three repetitions
+alternate forward and reverse implementation and worker-count order where
+applicable.
+
+The scaling experiment uses 1,200 EMBER2024 files~\cite{joyce2025ember2024}
+and three repetitions. It samples 100 files from each of 12 strata defined
+by class and file format. Total input size is
+6,661,948,050 bytes.  File sizes are at most 98,502,725 bytes.  The largest file
+is 1.48\% of the input bytes.  Each native process sorts the file list by
+descending size.  Each file is one work item.  Persistent C worker threads take
+work from their local deque and steal from the back of another deque when their
+local deque is empty.  Each worker owns its digest set and input buffer.
+
+For $p$ workers, the Intel system binds the process to the first $p$ CPUs,
+with the eight performance cores before the twelve efficiency cores.
+Both systems use 1, 2, 4, 8, and 12 workers. Intel also uses 16 and 20.
+
+Scaling time is process wall time from launch through digest output.  Native
+total work is the sum of per-file buffered-read, digest-update, and
+digest-finalization times.  Peak resident memory is sampled every 20 ms for the
+single native process.  It excludes the operating-system file cache.
+
+The Java comparison invokes the unmodified jLZJD JAR with its internal
+work-stealing pool and receives the same descending-size file list.  Java and
+native runtime ratios use the median one-worker wall time for the same
+implementation and host.  Absolute Java and C runtime comparisons use median
+process wall time.
+
+For digest comparison, every method is first checked against the saved exact
+cardinality for every pair.  Natural pairs are selected to reproduce the
+complete intersection distribution.  Every reported timing is the arithmetic
+mean time per comparison.  The overlap-sensitivity experiment uses 4,096 real
+digest pairs selected by a deterministic reservoir across every populated
+exact intersection score.  The pairs are grouped into one-percentage-point
+intersection bands, and each plotted point is the mean of nine calibrated
+timings.
+
+\subsection{Digest comparison}
+
+Table~\ref{tab:intersection-methods} reports the natural-pair comparison times
+for every measured method and host.
+
+\begin{table}[!h]
+\centering
+\small
+\setlength{\tabcolsep}{2pt}
+\caption{Mean nanoseconds per comparison for natural LZJD digest pairs. A dash denotes a method that was not measured or not applicable on that host.}
+\label{tab:intersection-methods}
+\begin{adjustbox}{max width=\columnwidth,center}
+\begin{tabular*}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{0.48\columnwidth}@{\extracolsep{\fill}}rrr@{}}
+\toprule
+\multicolumn{1}{c}{Method} & \multicolumn{1}{c}{Apple} &
+\multicolumn{1}{c}{Intel} & \multicolumn{1}{c}{Xeon VM} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Prior work}} \\
+Scalar merge (count only) & 2,492.5 & 2,022.2 & 5,079.4 \\
+Scalar merge (materialized) & -- & 1,930.9 & -- \\
+Inoue blocked $3\!\times\!3$ & -- & 1,492.2 & -- \\
+Inoue hierarchical $4\!\times\!4$ & 1,033.4 & 1,155.8 & -- \\
+Batcher odd--even merge $8\!\times\!8$ & 3,447.7 & 867.5 & 1,134.4 \\
+Batcher odd--even merge $16\!\times\!16$ & -- & -- & 1,317.0 \\
+FastPFor scalar & 2,112.9 & 1,830.6 & -- \\
+FastPFor V1/128 & 799.4 & 862.6 & -- \\
+FastPFor V1/256 & -- & 771.3 & -- \\
+Official jLZJD Java similarity & -- & 2,924.0 & 7,869.9 \\
+\addlinespace[2pt]
+\multicolumn{4}{@{}l}{\emph{Modified controls}} \\
+Inoue low-16 filter $8\!\times\!8$ & 1,554.9 & 1,929.8 & -- \\
+Saturating-rebase filter $8\!\times\!8$ & 1,844.4 & 2,134.2 & -- \\
+Conflict-detection control $8\!\times\!8$ & 8,684.5 & -- & 2,271.4 \\
+\addlinespace[2pt]
+\multicolumn{4}{@{}l}{\emph{This work}} \\
+Exact equality $2\!\times\!2$/128 & 2,013.5 & 1,438.3 & -- \\
+Exact equality $4\!\times\!4$/128 & 1,354.2 & 790.9 & 2,146.8 \\
+Exact equality $4\!\times\!4$/256 & 1,082.7 & 786.9 & -- \\
+Exact equality $8\!\times\!8$/256 & \textbf{650.6} & \textbf{541.9} & 1,398.1 \\
+Exact equality $8\!\times\!8$/256, two-step & -- & 558.6 & -- \\
+Exact equality $8\!\times\!8$/512 (portable) & 1,383.4 & -- & 4,104.0 \\
+Exact equality $8\!\times\!8$/512 (native permute) & -- & -- & 1,493.0 \\
+Exact equality $8\!\times\!8$/512, two-step & -- & -- & 2,044.5 \\
+Exact equality $16\!\times\!16$/512 & -- & -- & \textbf{981.7} \\
+\bottomrule
+\end{tabular*}
+\end{adjustbox}
+\end{table}
+
+The exact $8\!\times\!8$/256 method had the lowest natural-sample mean on Apple
+and Intel: 650.6 and 541.9 ns per comparison, respectively.  The M2
+256-bit entry is split across two native NEON vectors, and its 512-bit entries
+are emulated.  Intel uses native AVX2 for the 256-bit entries, native SSE4.2
+for the low-16 string-and-text entry, and two AVX2 vectors for the Batcher
+network.  The Apple low-16 row is the exact-verification substitute described
+in Related Work and is not a native STTNI implementation.  On the Xeon VM, the
+$16\!\times\!16$/512 exact-equality method had the lowest mean at 981.7 ns per
+comparison.  The $8\!\times\!8$/256 AVX2 method took 1,398.1 ns, the
+native-permute $8\!\times\!8$/512 method took 1,493.0 ns, and the
+$8\!\times\!8$/512 two-step method took 2,044.5 ns.  Figure~\ref{fig:overlap-sensitivity}
+shows how comparison time changes with intersection percentage.
+
+\begin{figure}[!h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.96\columnwidth,
+    height=0.56\columnwidth,
+    xlabel={intersection (\% of digest entries)},
+    ylabel={mean ns/comparison},
+    xmin=0,
+    xmax=100,
+    ymin=0,
+    grid=major,
+    tick label style={font=\scriptsize},
+    label style={font=\small},
+    legend style={
+        font=\scriptsize,
+        at={(0.5,1.03)},
+        anchor=south,
+        legend columns=2,
+        cells={anchor=west},
+        /tikz/every even column/.append style={column sep=3mm},
+        draw=none,
+    },
+]
+\addplot+[mark=none,blue] table[
+    x=intersection_percent,y=M0_scalar_count,col sep=tab]
+    {paper_data/plots/real_overlap_nasdev_mean.tsv};
+\addlegendentry{scalar merge}
+\addplot+[mark=none,red,dashed,very thick] table[
+    x=intersection_percent,y=M3_inoue_sttni_8x8,col sep=tab]
+    {paper_data/plots/real_overlap_nasdev_mean.tsv};
+\addlegendentry{Inoue STTNI}
+\addplot+[mark=none,black,very thick] table[
+    x=intersection_percent,y=M6b_exact_avx2_8x8,col sep=tab]
+    {paper_data/plots/real_overlap_nasdev_mean.tsv};
+\addlegendentry{exact 8x8/256 (this work)}
+\addplot+[mark=none,brown,dashdotted] table[
+    x=intersection_percent,y=M9_odd_even_network_avx2_split_8x8,col sep=tab]
+    {paper_data/plots/real_overlap_nasdev_mean.tsv};
+\addlegendentry{Batcher network}
+\addplot+[mark=none,teal,dotted,very thick] table[
+    x=intersection_percent,y=M10_fastpack_avx2,col sep=tab]
+    {paper_data/plots/real_overlap_nasdev_mean.tsv};
+\addlegendentry{FastPFor AVX2}
+\end{axis}
+\end{tikzpicture}
+\caption{Intel mean time per comparison for 4,096 real LZJD digest pairs
+selected across every populated exact intersection score and grouped into
+one-percentage-point intersection bands.  Each point is the mean of nine
+calibrated timings.  Every pair is validated before timing.}
+\Description{The Inoue low-16 filter and scalar merge show larger runtime
+changes across overlap levels than exact block equality, Batcher, and FastPFor.}
+\label{fig:overlap-sensitivity}
+\end{figure}
+
+STTNI increased from 363.1 ns per comparison in the first intersection band
+to a maximum of 7,284.2 ns at 62.4\% intersection, then decreased to
+1,879.1 ns for identical digests.  Exact $8\!\times\!8$/256 took 275.1 ns in
+the first band, reached a maximum of 483.4 ns, and took 335.0 ns for identical
+digests.  Figure~\ref{fig:intersection-distribution} reports the corresponding
+distribution of intersection cardinalities.
+
+\begin{figure}[!h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.96\columnwidth,
+    height=0.56\columnwidth,
+    xlabel={intersection cardinality},
+    ylabel={pair probability},
+    xmin=0,
+    xmax=1024,
+    ymode=log,
+    grid=major,
+    tick label style={font=\scriptsize},
+    label style={font=\small},
+]
+\addplot+[mark=none,very thick] table[x=intersection,y=probability,col sep=tab]
+    {paper_data/plots/intersection_distribution.tsv};
+\end{axis}
+\end{tikzpicture}
+\caption{Exact intersection-cardinality distribution over all 33,337,695
+unordered pairs among 8,166 valid 1,024-value digests.  The median is 37, the
+95th percentile is 192, and the mode is zero.}
+\Description{The probability of a pair is concentrated at low intersection
+cardinalities and falls by several orders of magnitude toward full overlap.}
+\label{fig:intersection-distribution}
+\end{figure}
+
+\subsection{Ablation}
+
+Table~\ref{tab:ablation} reports the digest-construction ablation.  The Java row
+is one end-to-end invocation of the unmodified JAR.  Native rows include the
+same file-list preparation and digest output.
+
+\begin{table}[!h]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\caption{Single-worker end-to-end runtime over three repetitions. Q: quotient
+set; K: completed-$k$ filter; S: speculation; B: bulk load. Java is the
+unmodified reference JAR. The features column lists cumulative enabled
+features; times are seconds.}
+\label{tab:ablation}
+\begin{adjustbox}{max width=\columnwidth,center}
+\begin{tabular*}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{0.43\columnwidth}@{\extracolsep{\fill}}crr@{}}
+\toprule
+\multicolumn{1}{c}{Configuration} & \multicolumn{1}{c}{Features} &
+\multicolumn{1}{c}{Min.} & \multicolumn{1}{c}{Median} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Intel Core Ultra 7 265K}} \\
+Java jLZJD & -- & 244.06 & 264.74 \\
+Native scalar & -- & 163.86 & 166.77 \\
+Quotient set & Q & 160.65 & 160.80 \\
+$+$ completed-$k$ & QK & 131.17 & 131.21 \\
+$+$ speculation & QKS & 123.42 & 124.65 \\
+$+$ bulk load (all) & QKSB & 117.41 & 119.72 \\
+\addlinespace[2pt]
+\multicolumn{4}{@{}l}{\emph{Apple M2 Max}} \\
+Java jLZJD & -- & 223.58 & 226.72 \\
+Native scalar & -- & 127.84 & 130.37 \\
+Quotient set & Q & 111.88 & 114.64 \\
+$+$ completed-$k$ & QK & 102.26 & 104.02 \\
+$+$ speculation & QKS & 112.39 & 116.42 \\
+$+$ bulk load (all) & QKSB & 106.40 & 116.26 \\
+\bottomrule
+\end{tabular*}
+\end{adjustbox}
+\end{table}
+
+On Intel, the all-optimizations median was 119.72 seconds, compared with
+264.74 seconds for Java and 131.21 seconds for the completed-$k$
+implementation.  Speculation and the single-load bulk path each reduced Intel
+runtime.  On Apple, completed-$k$ alone had the lowest median, 104.02 seconds,
+compared with 226.72 seconds for Java.  Adding speculation increased the median
+to 116.42 seconds; the single-load bulk path reduced it to 116.26 seconds.
+These increments therefore had different effects on the two instruction-set
+implementations.
+
+\subsection{Runtime by file size}
+
+Per-file time is buffered read plus digest update plus digest finalization.
+Each point groups files in a power-of-two size interval.  The center is the
+median of the per-file median runtimes.  The bars span the minimum and maximum.
+Figure~\ref{fig:runtime-size} reports these measurements for both hosts.
+
+\begin{figure}[!h]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={group size=1 by 2, vertical sep=1.45cm},
+    width=0.96\columnwidth,
+    height=0.50\columnwidth,
+    xmode=log,
+    ymode=log,
+    log basis x=2,
+    xtick={16384,262144,4194304,67108864},
+    xticklabels={$2^{14}$,$2^{18}$,$2^{22}$,$2^{26}$},
+    xlabel={file size $n$ (bytes)},
+    ylabel={runtime (ms)},
+    grid=major,
+    tick label style={font=\scriptsize},
+    label style={font=\small},
+    title style={font=\small},
+    error bars/y dir=both,
+    error bars/y explicit,
+    legend columns=3,
+    legend style={font=\scriptsize, cells={anchor=west}, draw=none},
+]
+\nextgroupplot[title={Intel Core Ultra 7 265K},xlabel={},legend to name=runtimeLegend]
+\addplot+[gray,mark=square] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/nasdev_lzjd_set_scalar_sentinel.tsv};
+\addlegendentry{scalar}
+\addplot+[mark=triangle] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/nasdev_lzjd_set_bucketed_quotient_avx2.tsv};
+\addlegendentry{quotient}
+\addplot+[mark=diamond] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/nasdev_lzjd_set_bucketed_quotient_prefix_skip_avx2.tsv};
+\addlegendentry{+ completed-$k$}
+\addplot+[mark=pentagon] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/nasdev_lzjd_set_bucketed_quotient_prefix_skip_speculative_scalar_pack_avx2.tsv};
+\addlegendentry{+ speculation}
+\addplot+[mark=star,very thick] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/nasdev_lzjd_set_bucketed_quotient_prefix_skip_speculative_single_load_avx2.tsv};
+\addlegendentry{all optimizations}
+
+\nextgroupplot[title={Apple M2 Max}]
+\addplot+[gray,mark=square] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/apple_m2max_lzjd_set_scalar_sentinel.tsv};
+\addplot+[mark=triangle] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/apple_m2max_lzjd_set_bucketed_quotient_avx2.tsv};
+\addplot+[mark=diamond] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/apple_m2max_lzjd_set_bucketed_quotient_prefix_skip_avx2.tsv};
+\addplot+[mark=pentagon] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/apple_m2max_lzjd_set_bucketed_quotient_prefix_skip_speculative_scalar_pack_avx2.tsv};
+\addplot+[mark=star,very thick] table[x=size_bin_geomean,y=median_ms,
+    y error plus=plus_ms,y error minus=minus_ms,col sep=tab]
+    {paper_data/plots/apple_m2max_lzjd_set_bucketed_quotient_prefix_skip_speculative_single_load_avx2.tsv};
+\end{groupplot}
+\end{tikzpicture}
+\par\pgfplotslegendfromname{runtimeLegend}
+\caption{Single-worker native C runtime by file size.  Bars are within-bin
+minima and maxima; lines connect within-bin medians.  The all-optimizations
+curve contains quotient buckets, completed-$k$ filtering, speculative hashing,
+and bulk loading.  The unmodified Java CLI does not expose per-file timings;
+its end-to-end runtime is reported in Table~\ref{tab:ablation}.}
+\Description{Stacked Intel and Apple plots show that median per-file runtime
+rises with file size for all five C configurations. The shared legend appears
+below the two plots.}
+\label{fig:runtime-size}
+\end{figure}
+
+\subsection{File-level CPU scaling and memory}
+
+Table~\ref{tab:scaling} reports the complete Java and final C scaling runtimes.
+
+\begin{table}[!h]
+\centering
+\small
+\caption{Median end-to-end runtime $T_p$ in seconds over three repetitions for
+the 1,200-file workload. Java is unmodified jLZJD; final C contains all
+optimizations.}
+\label{tab:scaling}
+\begin{adjustbox}{max width=\columnwidth,center}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}rrr@{}}
+\toprule
+\multicolumn{1}{c}{$p$} & \multicolumn{1}{c}{Java} &
+\multicolumn{1}{c}{final C} \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Intel Core Ultra 7 265K}} \\
+1  & 266.310 & 119.720 \\
+2  & 135.437 & 68.332 \\
+4  & 78.911  & 37.769 \\
+8  & 46.414  & 21.305 \\
+12 & 38.534  & 16.328 \\
+16 & 34.492  & 14.589 \\
+20 & 33.715  & 14.520 \\
+\addlinespace[2pt]
+\multicolumn{3}{@{}l}{\emph{Apple M2 Max}} \\
+1  & 208.138 & 116.264 \\
+2  & 113.632 & 59.293 \\
+4  & 70.564  & 34.133 \\
+8  & 39.535  & 19.539 \\
+12 & 35.528  & 18.006 \\
+\bottomrule
+\end{tabular*}
+\end{adjustbox}
+\end{table}
+
+Figure~\ref{fig:cpu-scaling} shows the corresponding self-speedup curves.
+
+\begin{figure}[!h]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={group size=1 by 2, vertical sep=1.45cm},
+    width=0.96\columnwidth,
+    height=0.47\columnwidth,
+    xmode=log,
+    log basis x=2,
+    ymode=log,
+    log basis y=2,
+    xmin=0.9,
+    ymin=0.9,
+    ymax=22,
+    ytick={1,2,4,8,16},
+    yticklabels={1,2,4,8,16},
+    xlabel={worker threads $p$},
+    ylabel={self-speedup $T_1/T_p$},
+    grid=major,
+    tick label style={font=\scriptsize},
+    label style={font=\small},
+    title style={font=\small},
+    legend columns=1,
+    legend style={font=\scriptsize, cells={anchor=west},
+                  at={(0.03,0.97)}, anchor=north west},
+]
+\nextgroupplot[
+    title={Intel Core Ultra 7 265K},
+    xlabel={},
+    xmax=21,
+    xtick={1,2,4,8,12,16,20},
+    xticklabels={1,2,4,8,12,16,20}
+]
+\addplot+[black,dashed,mark=none] coordinates {(1,1) (20,20)};
+\addlegendentry{ideal}
+\addplot+[mark=square,very thick] table[x=cpus,y=median_speedup,col sep=tab]
+    {paper_data/scaling_plots/nasdev_java.tsv};
+\addlegendentry{Java}
+\addplot+[mark=star,very thick] table[x=cpus,y=median_speedup,col sep=tab]
+    {paper_data/scaling_plots/nasdev_lzjd_set_bucketed_quotient_prefix_skip_speculative_single_load_avx2.tsv};
+\addlegendentry{final C}
+
+\nextgroupplot[
+    title={Apple M2 Max},
+    xmax=13,
+    xtick={1,2,4,8,12},
+    xticklabels={1,2,4,8,12}
+]
+\addplot+[black,dashed,mark=none] coordinates {(1,1) (12,12)};
+\addplot+[mark=square,very thick] table[x=cpus,y=median_speedup,col sep=tab]
+    {paper_data/scaling_plots/apple_m2max_java.tsv};
+\addplot+[mark=star,very thick] table[x=cpus,y=median_speedup,col sep=tab]
+    {paper_data/scaling_plots/apple_m2max_lzjd_set_bucketed_quotient_prefix_skip_speculative_single_load_avx2.tsv};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Median self-speedup $T_1/T_p$ for the unmodified Java implementation
+and final C implementation.  Each curve is normalized to its own one-worker
+runtime on the same host.  Final C contains quotient buckets, completed-$k$
+filtering, speculative hashing, and bulk loading.  Points above eight workers
+include efficiency cores.  The dashed line is ideal linear scaling.}
+\Description{Java and C both gain speed as workers are added, with sublinear
+scaling on the Intel Core Ultra and Apple M2 Max systems.}
+\label{fig:cpu-scaling}
+\end{figure}
+
+Worker phase-work balance distinguishes scheduling imbalance from concurrent
+work inflation.  Total-work inflation includes shared-cache contention,
+memory-bandwidth contention, file-cache bandwidth, and frequency changes.
+
+At eight workers, final C self-speedup was 5.62$\times$ on Intel and
+5.93$\times$ on Apple; Java self-speedup was 5.76$\times$ and 5.26$\times$.
+Median final C runtime decreased from 119.720 to 21.305 seconds on Intel and
+from 116.264 to 19.539 seconds on Apple.  Phase-work balance was 99.4\% and
+99.8\%, while total native work increased by factors of 1.42 and 1.35.  At the
+maximum worker counts, final C self-speedup was 8.25$\times$ for 20 Intel
+workers and 6.31$\times$ for 12 Apple workers; Java self-speedup was
+7.90$\times$ and 5.86$\times$.
+
+At one worker, the quotient-based implementations used 0.107 GiB on Intel and
+0.123 GiB on Apple, compared with 0.364 GiB and 0.509 GiB for the scalar set.
+At the maximum worker counts, all optimizations used 1.990 GiB on Intel and
+1.339 GiB on Apple; the scalar implementation used 4.198 GiB and 5.560 GiB.
+Table~\ref{tab:scaling-memory} reports all memory measurements.
+
+\begin{table}[!h]
+\centering
+\small
+\setlength{\tabcolsep}{2.5pt}
+\caption{Median peak sampled resident memory in GiB for one threaded process.
+Here $p_{max}=20$ on Intel and 12 on Apple. The ratio is
+RSS$_{p_{max}}$/RSS$_1$. RSS counts shared pages once and excludes the
+operating-system file cache.}
+\label{tab:scaling-memory}
+\begin{adjustbox}{max width=\columnwidth,center}
+\begin{tabular*}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{0.36\columnwidth}@{\extracolsep{\fill}}rrrr@{}}
+\toprule
+\multicolumn{1}{c}{Implementation} & \multicolumn{1}{c}{RSS$_1$} &
+\multicolumn{1}{c}{RSS$_8$} & \multicolumn{1}{c}{RSS$_{max}$} &
+\multicolumn{1}{c}{ratio} \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Intel Core Ultra 7 265K}} \\
+Java & 1.453 & 6.993 & 14.234 & 10.01 \\
+Native scalar & 0.364 & 2.287 & 4.198 & 11.66 \\
+Quotient & 0.107 & 0.823 & 1.965 & 18.31 \\
+$+$ completed-$k$ & 0.107 & 0.824 & 1.980 & 18.48 \\
+$+$ speculation & 0.107 & 0.823 & 1.964 & 18.29 \\
+All optimizations & 0.107 & 0.824 & 1.990 & 18.36 \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Apple M2 Max}} \\
+Java & 1.276 & 6.926 & 10.404 & 8.15 \\
+Native scalar & 0.509 & 3.807 & 5.560 & 10.92 \\
+Quotient & 0.123 & 0.917 & 1.363 & 11.09 \\
+$+$ completed-$k$ & 0.123 & 0.918 & 1.335 & 10.86 \\
+$+$ speculation & 0.123 & 0.915 & 1.346 & 10.97 \\
+All optimizations & 0.123 & 0.916 & 1.339 & 10.77 \\
+\bottomrule
+\end{tabular*}
+\end{adjustbox}
+\end{table}
+
+\subsection{Entropy-adjusted runtime}
+
+For each host and native C implementation, the model uses one median runtime
+per file:
+\[
+ \log(t_i)=\beta_0+\beta_n\log(n_i)+\beta_H H_i+\epsilon_i.
+\]
+$H_i$ is empirical byte entropy in bits per byte.  The reported effect is
+$100(\exp(\beta_H)-1)$ percent per additional entropy bit at fixed file size.
+Intervals and tests use HC3 heteroskedasticity-consistent standard
+errors~\cite{mackinnon1985hc3}. The
+coefficient is an adjusted association.  Table~\ref{tab:entropy} reports the
+fitted effects.
+
+Entropy is calculated in a separate C metadata pass and is not included in any
+digest runtime.  At fixed file size, scalar runtime increased by 4.82\% per
+entropy bit on Intel and 3.24\% on Apple.  All-optimizations runtime decreased
+by 4.56\% and 3.09\%, respectively.  The four intervals exclude zero.
+
+\bibliography{references}
+\bibliographystyle{ACM-Reference-Format}
+
+\clearpage
+\appendix
+\section{Full entropy regression results}
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{2pt}
+\caption{Association between byte entropy and native C runtime after adjustment
+for file size. $\Delta$ is the runtime change per additional entropy bit;
+intervals are 95\% HC3 intervals.}
+\label{tab:entropy}
+\begin{adjustbox}{max width=\columnwidth,center}
+\begin{tabular*}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{0.34\columnwidth}@{\extracolsep{\fill}}rrrr@{}}
+\toprule
+\multicolumn{1}{c}{Implementation} & \multicolumn{1}{c}{$\Delta$ (\%)} &
+\multicolumn{1}{c}{95\% CI} & \multicolumn{1}{c}{$p$} &
+\multicolumn{1}{c}{$R^2$} \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Intel Core Ultra 7 265K}} \\
+Native scalar & 4.82 & [2.91, 6.76] & 5.03e-07 & 0.993 \\
+Quotient set & -2.23 & [-4.58, 0.17] & 0.0683 & 0.973 \\
+$+$ completed-$k$ & -3.95 & [-6.17, -1.67] & 0.000747 & 0.976 \\
+$+$ speculation & -4.17 & [-6.30, -1.99] & 0.0002 & 0.978 \\
+All optimizations & -4.56 & [-6.70, -2.37] & 5.44e-05 & 0.978 \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Apple M2 Max}} \\
+Native scalar & 3.24 & [1.10, 5.43] & 0.00289 & 0.993 \\
+Quotient set & 1.19 & [-0.99, 3.41] & 0.288 & 0.981 \\
+$+$ completed-$k$ & -1.28 & [-3.38, 0.86] & 0.238 & 0.982 \\
+$+$ speculation & -2.88 & [-4.84, -0.88] & 0.00503 & 0.984 \\
+All optimizations & -3.09 & [-5.10, -1.04] & 0.00326 & 0.983 \\
+\bottomrule
+\end{tabular*}
+\end{adjustbox}
+\end{table}
+
+\end{document}

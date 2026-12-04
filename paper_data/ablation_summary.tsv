@@ -1,0 +1,13 @@
+host	strategy	label	min_seconds	median_seconds	max_seconds	speedup_vs_java
+nasdev	java	Java jLZJD	244.05818911	264.737964848	273.435197315	1.0
+nasdev	lzjd_set_scalar_sentinel	Native scalar	163.856456147	166.772678222	167.882144409	1.587418081129531
+nasdev	lzjd_set_bucketed_quotient_avx2	Quotient set	160.652407873	160.799401531	160.858096288	1.646386505965708
+nasdev	lzjd_set_bucketed_quotient_prefix_skip_avx2	Quotient + completed-$k$	131.166310956	131.210574064	131.212754787	2.0176572409390565
+nasdev	lzjd_set_bucketed_quotient_prefix_skip_speculative_scalar_pack_avx2	Quotient + completed-$k$ + speculation	123.417110465	124.654140337	124.814330834	2.1237799573466725
+nasdev	lzjd_set_bucketed_quotient_prefix_skip_speculative_single_load_avx2	All optimizations	117.414777878	119.719921523	119.753238024	2.21131087859208
+apple_m2max	java	Java jLZJD	223.581572459	226.716926084	227.465080209	1.0
+apple_m2max	lzjd_set_scalar_sentinel	Native scalar	127.84033625	130.367878208	131.079169625	1.7390551200217934
+apple_m2max	lzjd_set_bucketed_quotient_avx2	Quotient set	111.883532875	114.639167792	119.3040195	1.9776567681942057
+apple_m2max	lzjd_set_bucketed_quotient_prefix_skip_avx2	Quotient + completed-$k$	102.255116125	104.0228855	105.26254725	2.1794908398690787
+apple_m2max	lzjd_set_bucketed_quotient_prefix_skip_speculative_scalar_pack_avx2	Quotient + completed-$k$ + speculation	112.387734375	116.419521583	118.677533209	1.9474133117989554
+apple_m2max	lzjd_set_bucketed_quotient_prefix_skip_speculative_single_load_avx2	All optimizations	106.403124	116.2641525	116.879988958	1.9500157289152389
